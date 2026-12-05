@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"strings"
@@ -34,6 +35,8 @@ type KubernetesReporter struct {
 	reportPath     string
 	namespaceToLog NamespaceFilter
 	crs            []CRData
+	// Timestamps prefixes each dumped pod log line with an RFC3339 timestamp.
+	Timestamps bool
 }
 
 // CRData represents a cr to dump
@@ -85,6 +88,7 @@ func (r *KubernetesReporter) Dump(duration time.Duration, dumpSubpath string) {
 	}
 	r.logNodes(dumpSubpath)
 	r.logLogs(since, dumpSubpath)
+	r.logEvents(since, dumpSubpath)
 	r.logPods(dumpSubpath)
 
 	for _, cr := range r.crs {
@@ -102,13 +106,13 @@ func (r *KubernetesReporter) logPods(dirName string) {
 		if !r.namespaceToLog(pod.Namespace) {
 			continue
 		}
-		f, err := logFileFor(r.reportPath, dirName, pod.Namespace+"-pods_specs")
+		f, err := logFileFor(r.reportPath, dirName, pod.Namespace+"_"+pod.Name+"_pods_specs")
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "failed to open pods_specs file: %v\n", dirName)
 			return
 		}
 		defer f.Close()
-		fmt.Fprintf(f, fileSeparator)
+
 		j, err := json.MarshalIndent(pod, "", "    ")
 		if err != nil {
 			fmt.Println("Failed to marshal pods", err)
@@ -121,7 +125,7 @@ func (r *KubernetesReporter) logPods(dirName string) {
 func (r *KubernetesReporter) logNodes(dirName string) {
 	f, err := logFileFor(r.reportPath, dirName, "nodes")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to open nodes file: %v\n", dirName)
+		fmt.Fprintf(os.Stderr, "failed to open nodes file: %v: %v\n", dirName, err)
 		return
 	}
 	defer f.Close()
@@ -151,9 +155,9 @@ func (r *KubernetesReporter) logLogs(since time.Time, dirName string) {
 		if !r.namespaceToLog(pod.Namespace) {
 			continue
 		}
-		f, err := logFileFor(r.reportPath, dirName, pod.Namespace+"-pods_logs")
+		f, err := logFileFor(r.reportPath, dirName, pod.Namespace+"_"+pod.Name+"_pods_logs")
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to open pods_logs file: %v\n", dirName)
+			fmt.Fprintf(os.Stderr, "failed to open pods_logs file: %v: %v\n", dirName, err)
 			return
 		}
 		defer f.Close()
@@ -162,14 +166,14 @@ func (r *KubernetesReporter) logLogs(since time.Time, dirName string) {
 		containersToLog = append(containersToLog, pod.Spec.InitContainers...)
 		for _, container := range containersToLog {
 			logStart := metav1.NewTime(since)
-			logs, err := r.clients.Pods(pod.Namespace).GetLogs(pod.Name, &v1.PodLogOptions{Container: container.Name, SinceTime: &logStart}).DoRaw(context.Background())
+			logs, err := r.clients.Pods(pod.Namespace).GetLogs(pod.Name, &v1.PodLogOptions{Container: container.Name, SinceTime: &logStart, Timestamps: r.Timestamps}).DoRaw(context.Background())
 			if err == nil {
 				fmt.Fprintf(f, fileSeparator)
 				fmt.Fprintf(f, "Dumping logs for pod %s-%s-%s\n", pod.Namespace, pod.Name, container.Name)
 				fmt.Fprintln(f, string(logs))
 			}
 
-			logs, err = r.clients.Pods(pod.Namespace).GetLogs(pod.Name, &v1.PodLogOptions{Container: container.Name, SinceTime: &logStart, Previous: true}).DoRaw(context.Background())
+			logs, err = r.clients.Pods(pod.Namespace).GetLogs(pod.Name, &v1.PodLogOptions{Container: container.Name, SinceTime: &logStart, Previous: true, Timestamps: r.Timestamps}).DoRaw(context.Background())
 			if err == nil {
 				fmt.Fprintf(f, fileSeparator)
 				fmt.Fprintf(f, "Dumping previous logs for pod %s-%s-%s\n", pod.Namespace, pod.Name, container.Name)
@@ -180,19 +184,65 @@ func (r *KubernetesReporter) logLogs(since time.Time, dirName string) {
 	}
 }
 
+func (r *KubernetesReporter) logEvents(since time.Time, dirName string) {
+	f, err := logFileFor(r.reportPath, dirName, "events")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to open events file in [%s]: %v\n", dirName, err)
+		return
+	}
+	defer f.Close()
+
+	allNamespaces, err := r.clients.Namespaces().List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to list namespaces: %v\n", err)
+		return
+	}
+
+	for _, ns := range allNamespaces.Items {
+		if !r.namespaceToLog(ns.Name) {
+			continue
+		}
+
+		r.logEventsInNamespace(since, f, ns.Name)
+	}
+}
+
+func (r *KubernetesReporter) logEventsInNamespace(since time.Time, w io.Writer, namespace string) {
+	fmt.Fprintf(w, "%sDumping events for namespace %s\n", fileSeparator, namespace)
+
+	events, err := r.clients.Events(namespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to fetch events in ns[%s]: %v\n", namespace, err)
+		return
+	}
+
+	for _, event := range events.Items {
+		if event.CreationTimestamp.Time.Before(since) {
+			continue
+		}
+
+		j, err := json.MarshalIndent(event, "", "    ")
+		if err != nil {
+			fmt.Fprintf(w, "Failed to marshal event %T\n", event)
+			return
+		}
+		fmt.Fprintln(w, string(j))
+	}
+}
+
 func (r *KubernetesReporter) logCustomCR(cr runtimeclient.ObjectList, namespace *string, dirName string) {
-	f, err := logFileFor(r.reportPath, dirName, "crs")
+
+	fileName := getObjectKind(r.clients.Scheme(), cr)
+	if namespace != nil {
+		fileName = fmt.Sprintf("%s_%s", fileName, *namespace)
+	}
+
+	f, err := logFileFor(r.reportPath, dirName, fileName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to open crs file: %v\n", dirName)
 		return
 	}
 	defer f.Close()
-	fmt.Fprintf(f, fileSeparator)
-	if namespace != nil {
-		fmt.Fprintf(f, "Dumping %T in namespace %s\n", cr, *namespace)
-	} else {
-		fmt.Fprintf(f, "Dumping %T\n", cr)
-	}
 
 	options := []runtimeclient.ListOption{}
 	if namespace != nil {
@@ -229,4 +279,23 @@ func cleanDirName(dirName string) string {
 	res := strings.ReplaceAll(dirName, "/", "-")
 	res = strings.ReplaceAll(res, " ", "_")
 	return res
+}
+
+func getObjectKind(typer runtime.ObjectTyper, cr runtimeclient.ObjectList) string {
+	gvks, _, err := typer.ObjectKinds(cr)
+	if err != nil {
+		return "lostfound"
+	}
+
+	for _, gvk := range gvks {
+		if len(gvk.Kind) == 0 {
+			continue
+		}
+		if len(gvk.Version) == 0 || gvk.Version == runtime.APIVersionInternal {
+			continue
+		}
+		return gvk.Kind
+	}
+
+	return "lostfound"
 }
