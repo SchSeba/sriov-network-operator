@@ -198,20 +198,35 @@ jobs:
       test,
       golangci,
     ]
-    runs-on: [ sriov ]
+    # Free GitHub-hosted runner with KVM, using the same make target that also
+    # works on a bare-metal libvirt host.
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
     env:
       TEST_REPORT_PATH: k8s-artifacts
+      CLUSTER_NAME: virtual
+      # Switchdev mock SmartNIC driver bound to one attested emulated igb PF per worker.
+      MOCK_SMARTNIC_REPO: https://github.com/SchSeba/switchdev-mock-driver.git
+      MOCK_SMARTNIC_REF: da72a741c756c705fb44a38065d0410b51b99085
+      # OVS CNI build carrying the emulated-PF fixes validated in the virtual lab.
+      OVS_CNI_IMAGE: quay.io/schseba/ovs-cni-plugin@sha256:9910316ae01cbfc6219a7fa30ba83913fd25374c15a32d47056958f0505f6f29
     steps:
       - name: Check out code into the Go module directory
         uses: actions/checkout@v7
 
-      - name: Set up Go 1.26
-        uses: actions/setup-go@v7
+      - name: Set up virtual e2e host
+        uses: ./.github/actions/setup-virtual-e2e-host
         with:
           go-version: 1.26.x
 
       - name: run test
-        run: make test-e2e-conformance-virtual-k8s-cluster-ci
+        run: |
+          sudo -E env "PATH=$PATH" "HOME=/root" "PYTHONUNBUFFERED=1" \
+            make test-e2e-conformance-virtual-k8s-cluster-ci
+
+      - name: Make test reports readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" "$TEST_REPORT_PATH" || true
 
       - uses: actions/upload-artifact@v7
         if: always()
@@ -222,8 +237,8 @@ jobs:
       - name: remove virtual cluster
         if: always()
         run: |
-          kcli delete cluster $CLUSTER_NAME -y
-          kcli delete network $CLUSTER_NAME -y
+          sudo -n env HOME=/root kcli delete cluster $CLUSTER_NAME -y || true
+          sudo -n env HOME=/root kcli delete network $CLUSTER_NAME -y || true
 
   virtual-ocp:
     name: ocp
